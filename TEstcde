@@ -1,0 +1,321 @@
+using System.IdentityModel.Tokens.Jwt;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using CustomerManagement.Domain.Entities;
+using CustomerManagement.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.TestHost;
+
+namespace Application.Tests;
+
+public sealed class AuthenticationApiTests : IClassFixture<AuthenticationApiFactory>
+{
+    private const string Email = "test.user@example.com";
+    private const string Password = "A-Strong-Test-Password1!";
+    private readonly AuthenticationApiFactory _factory;
+
+    public AuthenticationApiTests(AuthenticationApiFactory factory)
+    {
+        _factory = factory;
+    }
+
+    [Fact]
+    public async Task Register_WithAdminToken_CreatesUserWithProfileDetails()
+    {
+        await _factory.ResetDatabaseAsync();
+        await _factory.SeedUserAsync("admin@example.com", Password, "Admin");
+        using var client = _factory.CreateClient();
+        using var loginResponse = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = "admin@example.com",
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
+        using var loginBody = await JsonDocument.ParseAsync(await loginResponse.Content.ReadAsStreamAsync());
+        var accessToken = loginBody.RootElement.GetProperty("accessToken").GetString();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+        var response = await client.PostAsJsonAsync("/api/auth/register", new
+        {
+            firstName = "  Jane ",
+            lastName = " Doe  ",
+            email = "  JANE.DOE@example.com  ",
+            password = Password,
+            role = " User ",
+            phoneNumber = " 555-0101 ",
+            address = "  1 Main Street  "
+        });
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var createdUser = await userManager.FindByEmailAsync("jane.doe@example.com");
+        Assert.NotNull(createdUser);
+        Assert.Equal("Jane", createdUser.FirstName);
+        Assert.Equal("Doe", createdUser.LastName);
+        Assert.Equal("555-0101", createdUser.PhoneNumber);
+        Assert.Equal("1 Main Street", createdUser.Address);
+        Assert.Contains("User", await userManager.GetRolesAsync(createdUser));
+    }
+
+    [Fact]
+    public async Task Login_WithInvalidPassword_ReturnsUnauthorized()
+    {
+        await _factory.ResetDatabaseAsync();
+        await _factory.SeedUserAsync(Email, Password);
+        using var client = _factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = Email,
+            password = "incorrect-password"
+        });
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Login_WithValidCredentials_ReturnsJwtWithoutRefreshCookie()
+    {
+        await _factory.ResetDatabaseAsync();
+        await _factory.SeedUserAsync(Email, Password);
+        using var client = _factory.CreateClient();
+
+        var response = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = Email,
+            password = Password
+        });
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var body = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync());
+        var accessToken = body.RootElement.GetProperty("accessToken").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(accessToken));
+
+        var jwt = new JwtSecurityTokenHandler().ReadJwtToken(accessToken);
+        var bearerOptions = _factory.Services
+            .GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+        var validationKey = Assert.IsType<Microsoft.IdentityModel.Tokens.SymmetricSecurityKey>(
+            bearerOptions.TokenValidationParameters.IssuerSigningKey);
+        Assert.Equal(Encoding.UTF8.GetBytes(AuthenticationApiFactory.SigningKey), validationKey.Key);
+        Assert.True(
+            jwt.Header.Kid is null || jwt.Header.Kid == validationKey.KeyId,
+            $"JWT kid '{jwt.Header.Kid}' does not match validation key id '{validationKey.KeyId}'.");
+        new JwtSecurityTokenHandler().ValidateToken(
+            accessToken,
+            bearerOptions.TokenValidationParameters,
+            out _);
+        var jsonTokenValidation = await new Microsoft.IdentityModel.JsonWebTokens.JsonWebTokenHandler()
+            .ValidateTokenAsync(accessToken, bearerOptions.TokenValidationParameters);
+        Assert.True(jsonTokenValidation.IsValid, jsonTokenValidation.Exception?.ToString());
+        Assert.Equal("test-user-id", jwt.Subject);
+        Assert.Equal("CustomerManagementAPI", jwt.Issuer);
+        Assert.Contains("CustomerManagementClient", jwt.Audiences);
+        Assert.False(string.IsNullOrWhiteSpace(jwt.Id));
+        Assert.True(jwt.ValidTo > DateTime.UtcNow);
+        Assert.False(response.Headers.Contains("Set-Cookie"));
+    }
+
+    [Fact]
+    public async Task Logout_RevokesAccessTokenAndRejectsItAfterward()
+    {
+        await _factory.ResetDatabaseAsync();
+        await _factory.SeedUserAsync(Email, Password);
+        using var client = _factory.CreateClient();
+        var loginResponse = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = Email,
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
+        using var body = await JsonDocument.ParseAsync(await loginResponse.Content.ReadAsStreamAsync());
+        var accessToken = body.RootElement.GetProperty("accessToken").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(accessToken));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+        var logoutResponse = await client.PostAsync("/api/auth/logout", content: null);
+
+        Assert.Equal(HttpStatusCode.NoContent, logoutResponse.StatusCode);
+        var customersResponse = await client.GetAsync("/api/customers");
+        Assert.Equal(HttpStatusCode.Unauthorized, customersResponse.StatusCode);
+
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var revokedToken = await dbContext.RevokedAccessTokens.SingleAsync();
+        Assert.Equal(new JwtSecurityTokenHandler().ReadJwtToken(accessToken).Id, revokedToken.TokenId);
+    }
+
+    [Fact]
+    public async Task Customers_WithoutBearerToken_ReturnsUnauthorized()
+    {
+        await _factory.ResetDatabaseAsync();
+        using var client = _factory.CreateClient();
+
+        var response = await client.GetAsync("/api/customers");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Customers_WithInvalidBearerToken_ReturnsUnauthorized()
+    {
+        await _factory.ResetDatabaseAsync();
+        using var client = _factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "not-a-jwt");
+
+        var response = await client.GetAsync("/api/customers");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    [Fact]
+    public async Task Customers_WithValidBearerToken_ReturnsOk()
+    {
+        await _factory.ResetDatabaseAsync();
+        await _factory.SeedUserAsync(Email, Password);
+        using var client = _factory.CreateClient();
+        using var loginResponse = await client.PostAsJsonAsync("/api/auth/login", new
+        {
+            email = Email,
+            password = Password
+        });
+        Assert.Equal(HttpStatusCode.OK, loginResponse.StatusCode);
+        using var body = await JsonDocument.ParseAsync(await loginResponse.Content.ReadAsStreamAsync());
+        var accessToken = body.RootElement.GetProperty("accessToken").GetString();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+        var response = await client.GetAsync("/api/customers");
+
+        Assert.True(
+            response.StatusCode == HttpStatusCode.OK,
+            $"Expected 200 OK but received {(int)response.StatusCode}. Bearer challenge: {string.Join(";", response.Headers.WwwAuthenticate)}");
+        Assert.Equal("[]", await response.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
+    public async Task Cors_PreflightFromAngularOrigin_AllowsOriginAndCredentials()
+    {
+        await _factory.ResetDatabaseAsync();
+        using var client = _factory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Options, "/api/customers");
+        request.Headers.TryAddWithoutValidation("Origin", "http://localhost:4200");
+        request.Headers.TryAddWithoutValidation("Access-Control-Request-Method", "GET");
+        request.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", "authorization,content-type");
+
+        var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal("http://localhost:4200", Assert.Single(response.Headers.GetValues("Access-Control-Allow-Origin")));
+        Assert.Equal("true", Assert.Single(response.Headers.GetValues("Access-Control-Allow-Credentials")));
+        Assert.Contains("GET", Assert.Single(response.Headers.GetValues("Access-Control-Allow-Methods")));
+    }
+}
+
+public sealed class AuthenticationApiFactory : WebApplicationFactory<Program>
+{
+    public const string SigningKey = "test-only-key-for-integration-tests-0123456789-abcdef";
+    private readonly SqliteConnection _connection = new("Data Source=:memory:");
+
+    public AuthenticationApiFactory()
+    {
+        _connection.Open();
+    }
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        builder.UseEnvironment("Development");
+        builder.ConfigureAppConfiguration((_, configuration) =>
+        {
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Jwt:Key"] = SigningKey,
+                ["Jwt:Issuer"] = "CustomerManagementAPI",
+                ["Jwt:Audience"] = "CustomerManagementClient",
+                ["Cors:AllowedOrigins:0"] = "http://localhost:4200"
+            });
+        });
+
+        builder.ConfigureTestServices(services =>
+        {
+            services.RemoveAll<DbContextOptions<ApplicationDbContext>>();
+            services.RemoveAll<IDbContextOptionsConfiguration<ApplicationDbContext>>();
+            services.RemoveAll<ApplicationDbContext>();
+            services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite(_connection));
+            services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, options =>
+            {
+                options.TokenValidationParameters.IssuerSigningKey =
+                    new Microsoft.IdentityModel.Tokens.SymmetricSecurityKey(Encoding.UTF8.GetBytes(SigningKey));
+            });
+        });
+    }
+
+    public async Task ResetDatabaseAsync()
+    {
+        await using var scope = Services.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        await dbContext.Database.EnsureCreatedAsync();
+        await dbContext.RevokedAccessTokens.ExecuteDeleteAsync();
+        await dbContext.Customers.IgnoreQueryFilters().ExecuteDeleteAsync();
+        await dbContext.Users.ExecuteDeleteAsync();
+    }
+
+    public async Task SeedUserAsync(string email, string password, params string[] roles)
+    {
+        await using var scope = Services.CreateAsyncScope();
+        var userManager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
+        var user = new ApplicationUser
+        {
+            Id = "test-user-id",
+            UserName = email,
+            Email = email,
+            EmailConfirmed = true
+        };
+        var result = await userManager.CreateAsync(user, password);
+        if (!result.Succeeded)
+        {
+            throw new InvalidOperationException(string.Join("; ", result.Errors.Select(error => error.Description)));
+        }
+
+        foreach (var role in roles)
+        {
+            if (!await roleManager.RoleExistsAsync(role))
+            {
+                var roleResult = await roleManager.CreateAsync(new IdentityRole(role));
+                if (!roleResult.Succeeded)
+                {
+                    throw new InvalidOperationException(string.Join("; ", roleResult.Errors.Select(error => error.Description)));
+                }
+            }
+
+            var addRoleResult = await userManager.AddToRoleAsync(user, role);
+            if (!addRoleResult.Succeeded)
+            {
+                throw new InvalidOperationException(string.Join("; ", addRoleResult.Errors.Select(error => error.Description)));
+            }
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            _connection.Dispose();
+        }
+    }
+}
